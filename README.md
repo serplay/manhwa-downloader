@@ -45,8 +45,20 @@ Point the client at a different API with `VITE_API_TARGET=http://host:port npm r
 
 ### Deploy
 
-- **API**: any Docker host. `server/render.yaml` is a Render blueprint for a single web service with a persistent disk. Set `CORS_ORIGINS` to the client's origin.
-- **Client**: static build (`npm run build`) served by Vercel. `client/vercel.json` rewrites `/api/*` to the API host, so the client never needs the API URL at build time.
+- **API**: any Docker host, or Vercel as a container. `server/render.yaml` is a Render blueprint for a single web service with a persistent disk. Set `ALLOWED_ORIGINS` to the client's origin (CORS follows it).
+- **Client**: static build (`npm run build`) served by Vercel. Set `VITE_API_BASE` to the API's URL in the Vercel project; the browser calls the API directly. (There is deliberately no `/api` rewrite: proxying through the client project made every byte cross Vercel twice and hid visitors' IPs from the rate limiter.)
+
+#### Abuse protection
+
+The API serves only its own site and rations each client:
+
+- **Origin check**: with `ALLOWED_ORIGINS` set, requests must carry an allowed `Origin` or `Referer`. `/health` and `/robots.txt` are exempt.
+- **Per-IP rate limits** (token buckets): catalogue ~30/min, task status ~120/min, covers ~120/min, new downloads 10/hour, archive fetches 30/hour. Over the limit: `429` with `Retry-After`.
+- **Download caps**: `MAX_CHAPTERS_PER_TASK`, `MAX_ACTIVE_TASKS_PER_IP`, `MAX_QUEUED_TASKS`, and `MAX_FILE_FETCHES` per archive.
+- **Image proxy**: allowlisted hosts only; Photon (`iN.wp.com`) URLs only when the image they wrap is on an allowed host; covers over `MAX_IMAGE_BYTES` are refused. Covers carry `CDN-Cache-Control` so the Vercel CDN serves repeats.
+- **Hidden by default in production**: `/docs` (`DOCS_ENABLED`) and `/tasks` (needs `ADMIN_TOKEN`).
+
+The limits are per instance. On Vercel, add Firewall rules as the edge-wide backstop: a rate limit on the API domain (e.g. 300 requests / 60 s per IP, deny), the managed Bot Protection rule set, and "Block AI bots".
 
 ## Configuration
 
@@ -55,7 +67,10 @@ All settings are environment variables; see `server/.env.example`. The ones that
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT`, `BIND` | `8000`, `0.0.0.0` | Listen address |
-| `CORS_ORIGINS` | `*` | Comma-separated allowed origins |
+| `ALLOWED_ORIGINS` | empty (check off) | Origins whose pages may call the API |
+| `CORS_ORIGINS` | `ALLOWED_ORIGINS`, else `*` | Comma-separated CORS origins |
+| `TRUST_PROXY_HEADERS` | `true` | Take the client IP from `X-Real-IP` / `X-Forwarded-For` |
+| `RATE_LIMIT_ENABLED` | `true` | Per-IP rate limits |
 | `DOWNLOAD_DIR` | `./Downloads` | Working directory for archives |
 | `MAX_CONCURRENT_DOWNLOADS` | `2` | Parallel download jobs |
 | `IMAGE_CONCURRENCY` | `6` | Parallel page fetches per chapter |
