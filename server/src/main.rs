@@ -26,15 +26,20 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState::new(config.clone()).await?);
     state.engine.remove_orphans().await;
     tokio::spawn(Arc::clone(&state.engine).sweep_forever());
+    tokio::spawn(Arc::clone(&state.limiter).sweep_forever());
     let app = api::router(state);
 
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), "manhwa-server listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Socket peer addresses back the rate limiter when proxy headers are not trusted.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     tracing::info!("shut down cleanly");
     Ok(())
 }

@@ -135,22 +135,7 @@ mod tests {
     use super::*;
 
     fn registry() -> Registry {
-        let config = Config {
-            bind: "127.0.0.1".parse().unwrap(),
-            port: 0,
-            download_dir: std::env::temp_dir(),
-            max_concurrent_downloads: 1,
-            image_concurrency: 1,
-            cache_ttl: std::time::Duration::from_secs(1),
-            status_ttl: std::time::Duration::from_secs(1),
-            request_timeout: std::time::Duration::from_secs(1),
-            cors_origins: vec![],
-            proxy_extra_hosts: vec![],
-            browser_enabled: false,
-            impersonation_enabled: false,
-            bato_base_url: "https://bato.si".into(),
-        };
-        Registry::new(&config)
+        Registry::new(&Config::for_tests())
     }
 
     #[test]

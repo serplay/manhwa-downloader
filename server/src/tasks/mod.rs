@@ -10,7 +10,10 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,6 +25,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
+    api::guard::ClientIp,
+    config::AbuseConfig,
     error::{AppError, AppResult},
     model::{FetchTier, Format},
     pipeline::{self, ChapterDir, Packaged, images, safe_label},
@@ -37,7 +42,6 @@ const SUCCESS_RETENTION: Duration = Duration::from_secs(900);
 /// How long failed and cancelled entries stay visible to status polls.
 const TERMINAL_RETENTION: Duration = Duration::from_secs(600);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
-pub const MAX_CHAPTERS_PER_TASK: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ChapterRef {
@@ -122,6 +126,10 @@ struct TaskEntry {
     workdir: PathBuf,
     packaged: Mutex<Option<Packaged>>,
     finished_at: Mutex<Option<Instant>>,
+    /// Who started it, for the per-client cap on unfinished downloads.
+    owner: Option<ClientIp>,
+    /// Full fetches of the finished archive so far.
+    fetches: AtomicU32,
 }
 
 impl TaskEntry {
@@ -138,6 +146,7 @@ pub struct TaskEngine {
     semaphore: Arc<Semaphore>,
     download_dir: PathBuf,
     image_concurrency: usize,
+    limits: AbuseConfig,
     pub rar_available: bool,
 }
 
@@ -152,6 +161,7 @@ impl TaskEngine {
         download_dir: PathBuf,
         max_concurrent: usize,
         image_concurrency: usize,
+        limits: AbuseConfig,
     ) -> anyhow::Result<Self> {
         tokio::fs::create_dir_all(&download_dir).await?;
         let rar_available = pipeline::cbr::rar_available().await;
@@ -160,6 +170,7 @@ impl TaskEngine {
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             download_dir,
             image_concurrency,
+            limits,
             rar_available,
         })
     }
@@ -183,6 +194,33 @@ impl TaskEngine {
         if removed > 0 {
             tracing::info!(removed, "removed orphaned download directories");
         }
+    }
+
+    /// Refuse a new download when the client already has its share running
+    /// or the whole queue is full.
+    fn check_capacity(&self, owner: Option<ClientIp>) -> AppResult<()> {
+        let mut total = 0;
+        let mut mine = 0;
+        for e in self.tasks.iter() {
+            if e.status.borrow().state.is_terminal() {
+                continue;
+            }
+            total += 1;
+            if owner.is_some() && e.owner == owner {
+                mine += 1;
+            }
+        }
+        if mine >= self.limits.max_active_tasks_per_ip {
+            return Err(AppError::RateLimited {
+                retry_after_secs: 60,
+            });
+        }
+        if total >= self.limits.max_queued_tasks {
+            return Err(AppError::RateLimited {
+                retry_after_secs: 120,
+            });
+        }
+        Ok(())
     }
 
     pub fn active_count(&self) -> usize {
@@ -229,8 +267,10 @@ impl TaskEngine {
     }
 
     /// Resolve the archive of a finished task. 409 while it is still running,
-    /// 404 once the retention window has closed and the task is gone.
-    pub fn collectable(&self, id: Uuid) -> AppResult<Collectable> {
+    /// 404 once the retention window has closed and the task is gone, or once
+    /// it has been fetched `max_file_fetches` times. `count` marks a full fetch
+    /// (a GET) as opposed to a HEAD probe.
+    pub fn collectable(&self, id: Uuid, count: bool) -> AppResult<Collectable> {
         let entry = self.entry(id)?;
         let status = entry.status.borrow().clone();
         match status.state {
@@ -253,6 +293,17 @@ impl TaskEngine {
             .unwrap()
             .clone()
             .ok_or_else(|| AppError::NotFound(format!("task {id} has no file")))?;
+        let cap = self.limits.max_file_fetches;
+        let used = if count {
+            entry.fetches.fetch_add(1, Ordering::Relaxed)
+        } else {
+            entry.fetches.load(Ordering::Relaxed)
+        };
+        if used >= cap {
+            return Err(AppError::NotFound(format!(
+                "task {id} has already been downloaded {cap} times; start a new download"
+            )));
+        }
         Ok(Collectable {
             packaged,
             comic_title: status.comic_title,
@@ -260,15 +311,22 @@ impl TaskEngine {
     }
 
     /// Validate and queue a download. Returns the initial status.
-    pub fn spawn(&self, state: SharedState, req: DownloadRequest) -> AppResult<TaskStatus> {
+    pub fn spawn(
+        &self,
+        state: SharedState,
+        req: DownloadRequest,
+        owner: Option<ClientIp>,
+    ) -> AppResult<TaskStatus> {
         if req.chapters.is_empty() {
             return Err(AppError::Validation("select at least one chapter".into()));
         }
-        if req.chapters.len() > MAX_CHAPTERS_PER_TASK {
+        let max_chapters = self.limits.max_chapters_per_task;
+        if req.chapters.len() > max_chapters {
             return Err(AppError::Validation(format!(
-                "at most {MAX_CHAPTERS_PER_TASK} chapters per download"
+                "at most {max_chapters} chapters per download"
             )));
         }
+        self.check_capacity(owner)?;
         if req.comic_title.chars().count() > 200 {
             return Err(AppError::Validation("comic title is too long".into()));
         }
@@ -315,6 +373,8 @@ impl TaskEngine {
             workdir: workdir.clone(),
             packaged: Mutex::new(None),
             finished_at: Mutex::new(None),
+            owner,
+            fetches: AtomicU32::new(0),
         });
         self.tasks.insert(id, Arc::clone(&entry));
 

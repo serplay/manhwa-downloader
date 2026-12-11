@@ -7,6 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures::StreamExt;
 use serde::Deserialize;
 use url::Url;
 use utoipa::IntoParams;
@@ -52,6 +53,22 @@ pub struct ProxyParams {
     pub url: String,
     /// Referer the host expects.
     pub referer: Option<String>,
+}
+
+/// WordPress's Photon CDN (`i0.wp.com` .. `i3.wp.com`) fetches and serves any
+/// image on the internet named in its path: `i0.wp.com/<host>/<path>`. Leaving
+/// it on the allowlist unconditionally made this route an open image proxy, so
+/// a Photon URL is only allowed when the host it wraps is allowed itself.
+fn photon_inner_host(url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let is_photon = host.strip_suffix(".wp.com").is_some_and(|sub| {
+        sub.len() == 2 && sub.starts_with('i') && sub.as_bytes()[1].is_ascii_digit()
+    });
+    if !is_photon {
+        return None;
+    }
+    let inner = url.path_segments()?.find(|seg| !seg.is_empty())?;
+    Some(inner.to_ascii_lowercase())
 }
 
 pub fn host_allowed(host: &str, extra: &[String], source_hosts: &[String]) -> bool {
@@ -122,10 +139,19 @@ fn validate_target(state: &SharedState, raw: &str) -> AppResult<Url> {
                 .map(|h| h.trim_start_matches("www.").to_string())
         })
         .collect();
-    if !host_allowed(&host, &state.config.proxy_extra_hosts, &source_hosts) {
+    let extra = &state.config.proxy_extra_hosts;
+    if !host_allowed(&host, extra, &source_hosts) {
         tracing::warn!(%host, "image proxy refused host; add it to PROXY_EXTRA_HOSTS if legitimate");
         return Err(AppError::Validation(format!(
             "image host `{host}` is not allowed"
+        )));
+    }
+    if let Some(inner) = photon_inner_host(&url)
+        && (inner.ends_with("wp.com") || !host_allowed(&inner, extra, &source_hosts))
+    {
+        tracing::warn!(%inner, "image proxy refused a Photon URL wrapping a foreign host");
+        return Err(AppError::Validation(format!(
+            "image host `{inner}` is not allowed"
         )));
     }
     Ok(url)
@@ -173,14 +199,42 @@ pub async fn proxy_image(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&content_type).unwrap_or(HeaderValue::from_static("image/jpeg")),
     );
+    let max_bytes = state.config.abuse.max_image_bytes;
     if let Some(len) = upstream.headers.get(header::CONTENT_LENGTH) {
+        if len
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|n| n > max_bytes)
+        {
+            return Err(AppError::Upstream {
+                site: None,
+                message: "image is larger than this proxy relays".into(),
+            });
+        }
         headers.insert(header::CONTENT_LENGTH, len.clone());
     }
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=86400"),
     );
-    let body = Body::from_stream(upstream.into_stream());
+    // Covers never change. Cached on the Vercel CDN, a repeat request is served
+    // at the edge and never reaches the container.
+    headers.insert(
+        header::HeaderName::from_static("cdn-cache-control"),
+        HeaderValue::from_static("public, max-age=604800"),
+    );
+    // Stop relaying once the cap is passed, for hosts that send no length.
+    let mut sent: u64 = 0;
+    let stream = upstream.into_stream().map(move |chunk| {
+        let chunk = chunk?;
+        sent += chunk.len() as u64;
+        if sent > max_bytes {
+            return Err(std::io::Error::other("image exceeded the proxy size cap"));
+        }
+        Ok(chunk)
+    });
+    let body = Body::from_stream(stream);
     Ok((StatusCode::OK, headers, body).into_response())
 }
 
@@ -197,5 +251,20 @@ mod tests {
         assert!(host_allowed("mangapill.com", &extra, &sources));
         assert!(!host_allowed("evilmangadex.org", &extra, &sources));
         assert!(!host_allowed("localhost", &extra, &sources));
+    }
+
+    #[test]
+    fn photon_urls_expose_the_wrapped_host() {
+        let inner = |u: &str| photon_inner_host(&Url::parse(u).unwrap());
+        assert_eq!(
+            inner("https://i0.wp.com/toonily.com/wp-content/a.jpg").as_deref(),
+            Some("toonily.com")
+        );
+        assert_eq!(
+            inner("https://i3.wp.com/evil.example/x.png").as_deref(),
+            Some("evil.example")
+        );
+        assert_eq!(inner("https://s0.wp.com/x.png"), None);
+        assert_eq!(inner("https://toonily.com/x.png"), None);
     }
 }
