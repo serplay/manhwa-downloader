@@ -2,7 +2,7 @@ import createClient, { type Middleware } from "openapi-fetch";
 import type { paths } from "./schema";
 import type { ErrorDetail } from "./types";
 
-/** Prefix the API is reachable under: the Vite proxy in dev, the Vercel rewrite in prod. */
+/** Where the API is: the Vite proxy in dev, the API's own domain in prod (VITE_API_BASE). */
 export const API_BASE = import.meta.env.VITE_API_BASE ?? "/api";
 
 /** A failed request with the server's error envelope attached when it sent one. */
@@ -28,6 +28,10 @@ export class ApiError extends Error {
         return `${this.source ?? "This source"} needs a real browser to get past its Cloudflare check. Pick another source.`;
       case "UPSTREAM_TIMEOUT":
         return `${this.source ?? "The source"} did not respond in time. Try again or pick another source.`;
+      case "RATE_LIMITED":
+        return "You're going a bit fast. Wait a moment and try again.";
+      case "FORBIDDEN":
+        return "The server refused this request. Reload the page and try again.";
       case "NETWORK":
         return "Could not reach the server. Check your connection and try again.";
       default:

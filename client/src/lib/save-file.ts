@@ -6,8 +6,9 @@ export type SaveResult = "started" | "gone" | "error";
 /**
  * Hand a finished archive to the browser.
  *
- * A same-origin link with `download` makes the browser stream the file straight
- * to disk. Reading it with `fetch` first would buffer the whole archive in
+ * A link to the file makes the browser stream it straight to disk; the API's
+ * `Content-Disposition: attachment` names it (the `download` attribute below is
+ * ignored cross-origin, which is how the API is reached in production). Reading it with `fetch` first would buffer the whole archive in
  * memory and lose everything if the transfer breaks on the way, which is what
  * happens on multi-chapter downloads behind a proxy hop.
  *

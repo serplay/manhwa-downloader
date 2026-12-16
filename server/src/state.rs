@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Instant};
 use reqwest::Client;
 
 use crate::{
+    api::guard::RateLimiter,
     cache::Caches,
     config::Config,
     sources::{
@@ -22,6 +23,7 @@ pub struct AppState {
     pub registry: Registry,
     pub caches: Caches,
     pub engine: Arc<TaskEngine>,
+    pub limiter: Arc<RateLimiter>,
     pub started_at: Instant,
 }
 
@@ -44,6 +46,7 @@ impl AppState {
                 config.download_dir.clone(),
                 config.max_concurrent_downloads,
                 config.image_concurrency,
+                config.abuse.clone(),
             )
             .await?,
         );
@@ -54,6 +57,7 @@ impl AppState {
             registry,
             caches,
             engine,
+            limiter: Arc::new(RateLimiter::default()),
             started_at: Instant::now(),
         })
     }

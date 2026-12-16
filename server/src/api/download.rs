@@ -3,10 +3,10 @@
 use std::convert::Infallible;
 
 use axum::{
-    Json,
+    Extension, Json,
     body::{Body, Bytes},
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -20,6 +20,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
+    api::guard::ClientIp,
     error::{AppError, AppResult},
     pipeline::ascii_filename,
     state::SharedState,
@@ -44,9 +45,11 @@ pub struct DownloadAccepted {
         (status = 202, body = DownloadAccepted),
         (status = 400, body = crate::error::ErrorBody),
         (status = 422, description = "Unsupported format on this server", body = crate::error::ErrorBody),
+        (status = 429, description = "Too many downloads from this client or the server is full", body = crate::error::ErrorBody),
         (status = 501, description = "Source cannot download yet", body = crate::error::ErrorBody)))]
 pub async fn start_download(
     State(state): State<SharedState>,
+    client: Option<Extension<ClientIp>>,
     body: Bytes,
 ) -> AppResult<(StatusCode, Json<DownloadAccepted>)> {
     if body.is_empty() {
@@ -57,7 +60,8 @@ pub async fn start_download(
     let req = serde_json::from_slice::<DownloadRequest>(&body)
         .map_err(|e| AppError::Validation(format!("invalid request body: {e}")))?;
     let count = req.chapters.len();
-    let status = state.engine.spawn(state.clone(), req)?;
+    let owner = client.map(|Extension(ip)| ip);
+    let status = state.engine.spawn(state.clone(), req, owner)?;
     let id = status.task_id;
     Ok((
         StatusCode::ACCEPTED,
@@ -122,13 +126,16 @@ fn content_disposition(title: &str, extension: &str) -> HeaderValue {
     params(("task_id" = Uuid, Path)),
     responses(
         (status = 200, description = "The archive", content_type = "application/octet-stream"),
-        (status = 404, description = "Unknown task, failed task, or an archive whose retention window has closed", body = crate::error::ErrorBody),
+        (status = 404, description = "Unknown task, failed task, an archive whose retention window has closed, or one fetched too many times", body = crate::error::ErrorBody),
         (status = 409, description = "Task still running", body = crate::error::ErrorBody)))]
 pub async fn file(
     State(state): State<SharedState>,
+    method: Method,
     Path(task_id): Path<Uuid>,
 ) -> AppResult<Response> {
-    let collectable = state.engine.collectable(task_id)?;
+    // HEAD probes (the client checks the archive still exists) are free; each
+    // GET is a full archive leaving the server and counts against the cap.
+    let collectable = state.engine.collectable(task_id, method != Method::HEAD)?;
     let packaged = collectable.packaged;
     let file = tokio::fs::File::open(&packaged.path)
         .await
@@ -178,10 +185,29 @@ pub async fn cancel(
     }))
 }
 
+/// Every task on the server. Operator-only: task ids are the only thing
+/// standing between a visitor and someone else's archive, so this route
+/// needs `Authorization: Bearer $ADMIN_TOKEN` and does not exist without one.
 #[utoipa::path(get, path = "/tasks", tag = "downloads",
-    responses((status = 200, body = Vec<TaskStatus>)))]
-pub async fn list_tasks(State(state): State<SharedState>) -> Json<Vec<TaskStatus>> {
-    Json(state.engine.list())
+    responses((status = 200, body = Vec<TaskStatus>), (status = 404, body = crate::error::ErrorBody)))]
+pub async fn list_tasks(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<TaskStatus>>> {
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    match (&state.config.abuse.admin_token, presented) {
+        (Some(token), Some(p)) if constant_time_eq(token.as_bytes(), p.trim().as_bytes()) => {
+            Ok(Json(state.engine.list()))
+        }
+        _ => Err(AppError::NotFound("not found".into())),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]

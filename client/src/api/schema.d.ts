@@ -171,6 +171,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * Every task on the server. Operator-only: task ids are the only thing
+         *     standing between a visitor and someone else's archive, so this route
+         *     needs `Authorization: Bearer $ADMIN_TOKEN` and does not exist without one.
+         */
         get: operations["list_tasks"];
         put?: never;
         post?: never;
@@ -464,6 +469,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
+            /** @description Too many downloads from this client or the server is full */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
             /** @description Source cannot download yet */
             501: {
                 headers: {
@@ -563,7 +577,7 @@ export interface operations {
                     "application/octet-stream": unknown;
                 };
             };
-            /** @description Unknown task, failed task, or file already collected */
+            /** @description Unknown task, failed task, an archive whose retention window has closed, or one fetched too many times */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -761,6 +775,14 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TaskStatus"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
         };

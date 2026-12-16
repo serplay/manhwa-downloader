@@ -19,6 +19,11 @@ pub enum AppError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// The request did not come from a page of the site this API serves.
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("too many requests; try again in {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
     #[error("{0}")]
     Unsupported(String),
     #[error("unknown source `{0}`")]
@@ -72,6 +77,8 @@ impl AppError {
             Self::Validation(_) => "VALIDATION",
             Self::NotFound(_) => "NOT_FOUND",
             Self::Conflict(_) => "CONFLICT",
+            Self::Forbidden(_) => "FORBIDDEN",
+            Self::RateLimited { .. } => "RATE_LIMITED",
             Self::Unsupported(_) => "UNSUPPORTED",
             Self::UnknownSource(_) => "UNKNOWN_SOURCE",
             Self::SourceNotImplemented(_) => "SOURCE_NOT_IMPLEMENTED",
@@ -89,6 +96,8 @@ impl AppError {
             Self::Validation(_) | Self::UnknownSource(_) => StatusCode::BAD_REQUEST,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Unsupported(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::SourceNotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Upstream { .. } | Self::Parse { .. } => StatusCode::BAD_GATEWAY,
@@ -175,10 +184,20 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status();
+        let retry_after = match &self {
+            Self::RateLimited { retry_after_secs } => Some(*retry_after_secs),
+            _ => None,
+        };
         let body = ErrorBody {
             error: self.detail(),
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Some(secs) = retry_after {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, secs.into());
+        }
+        response
     }
 }
 
